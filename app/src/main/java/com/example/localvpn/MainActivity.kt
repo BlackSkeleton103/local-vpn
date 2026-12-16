@@ -37,7 +37,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
+import javax.net.ssl.HttpsURLConnection
 
 object VpnStateManager {
     private val _isRunning = MutableStateFlow(false)
@@ -54,15 +57,13 @@ object VpnStateManager {
 
     fun setRunning(running: Boolean) {
         _isRunning.value = running
-        addLog(if (running) "Локальный VPN-туннель успешно запущен" else "VPN-туннель остановлен")
+        addLog(if (running) "DoH-туннель (1.1.1.1) активен — интернет работает" else "VPN-туннель остановлен")
     }
 
-    fun recordPacket(bytes: Int, protocol: String, destIp: String) {
+    fun recordDnsQuery(domain: String, bytes: Int, status: String) {
         _packetsIntercepted.value += 1
         _bytesTransferred.value += bytes
-        if (_packetsIntercepted.value % 5 == 0L || _logs.value.size < 10) {
-            addLog("[$protocol] Пакет -> $destIp ($bytes байт)")
-        }
+        addLog("[$status] $domain")
     }
 
     fun addLog(message: String) {
@@ -70,7 +71,7 @@ object VpnStateManager {
         val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
             .format(java.util.Date())
         current.add(0, "[$time] $message")
-        if (current.size > 50) current.removeLast()
+        if (current.size > 60) current.removeLast()
         _logs.value = current
     }
 
@@ -91,6 +92,7 @@ class LocalTunnelVpnService : VpnService() {
         const val ACTION_CONNECT = "com.example.localvpn.CONNECT"
         const val ACTION_DISCONNECT = "com.example.localvpn.DISCONNECT"
         private const val TAG = "LocalVpnService"
+        private const val VIRTUAL_DNS = "10.0.0.53"
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -111,14 +113,15 @@ class LocalTunnelVpnService : VpnService() {
 
         try {
             val builder = Builder()
-                .setSession("LocalShield VPN")
+                .setSession("LocalShield DoH VPN")
                 .setMtu(1500)
                 .addAddress("10.0.0.2", 32)
-                .addDnsServer("1.1.1.1")
-                .addRoute("1.1.1.1", 32)
-                .addRoute("8.8.8.8", 32)
-                .addRoute("10.0.0.0", 24)
+                // Направляем в локальный TUN только DNS-запросы (10.0.0.53),
+                // чтобы основной видео/веб-трафик не тормозил, а DNS шел через наш шифрованный DoH-прокси
+                .addDnsServer(VIRTUAL_DNS)
+                .addRoute(VIRTUAL_DNS, 32)
 
+            // Исключаем само приложение из VPN, чтобы его HTTPS-запросы к Cloudflare не зацикливались
             try {
                 builder.addDisallowedApplication(packageName)
             } catch (e: Exception) {
@@ -149,17 +152,18 @@ class LocalTunnelVpnService : VpnService() {
     private suspend fun runPacketLoop(tunFd: ParcelFileDescriptor) = withContext(Dispatchers.IO) {
         val inputStream = FileInputStream(tunFd.fileDescriptor)
         val outputStream = FileOutputStream(tunFd.fileDescriptor)
-        val packet = ByteBuffer.allocate(32767)
+        val packet = ByteArray(32767)
 
         while (isActive && vpnInterface != null) {
             try {
-                val length = inputStream.read(packet.array())
+                val length = inputStream.read(packet)
                 if (length > 0) {
-                    packet.limit(length)
-                    parseIpHeader(packet, length)
-                    packet.clear()
+                    val copy = packet.copyOf(length)
+                    launch {
+                        handleIpPacket(copy, outputStream)
+                    }
                 } else {
-                    delay(10)
+                    delay(5)
                 }
             } catch (e: Exception) {
                 if (isActive) {
@@ -170,26 +174,166 @@ class LocalTunnelVpnService : VpnService() {
         }
     }
 
-    private fun parseIpHeader(buffer: ByteBuffer, length: Int) {
-        if (length < 20) return
-        val versionAndIhl = buffer.get(0).toInt()
-        val version = (versionAndIhl shr 4) and 0x0F
+    /**
+     * Разбирает входящий IPv4/UDP DNS-пакет, отправляет запрос по HTTPS (DoH) на Cloudflare 1.1.1.1
+     * и записывает готовый ответ обратно в TUN-интерфейс, чтобы браузер и YouTube мгновенно открывались.
+     */
+    private fun handleIpPacket(rawPacket: ByteArray, outputStream: FileOutputStream) {
+        if (rawPacket.size < 28) return
+        val version = (rawPacket[0].toInt() shr 4) and 0x0F
+        if (version != 4) return
 
-        if (version == 4) {
-            val protocolNum = buffer.get(9).toInt() and 0xFF
-            val protocolName = when (protocolNum) {
-                1 -> "ICMP"
-                6 -> "TCP"
-                17 -> "UDP/DNS"
-                else -> "IP($protocolNum)"
+        val ihl = (rawPacket[0].toInt() and 0x0F) * 4
+        val protocol = rawPacket[9].toInt() and 0xFF
+        // Обрабатываем только UDP (17)
+        if (protocol != 17 || rawPacket.size < ihl + 8) return
+
+        val srcIp = rawPacket.copyOfRange(12, 16)
+        val dstIp = rawPacket.copyOfRange(16, 20)
+
+        val srcPort = ((rawPacket[ihl].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 1].toInt() and 0xFF)
+        val dstPort = ((rawPacket[ihl + 2].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 3].toInt() and 0xFF)
+
+        if (dstPort != 53) return
+
+        val dnsPayloadOffset = ihl + 8
+        if (rawPacket.size <= dnsPayloadOffset) return
+        val dnsQuery = rawPacket.copyOfRange(dnsPayloadOffset, rawPacket.size)
+        val domainName = extractDomainName(dnsQuery)
+
+        // Отправляем DNS-запрос через шифрованный DNS-over-HTTPS (Cloudflare)
+        val dnsResponse = queryCloudflareDoH(dnsQuery)
+        if (dnsResponse != null) {
+            val responsePacket = buildUdpIpv4Packet(
+                srcIp = dstIp,
+                dstIp = srcIp,
+                srcPort = dstPort,
+                dstPort = srcPort,
+                payload = dnsResponse
+            )
+            synchronized(outputStream) {
+                try {
+                    outputStream.write(responsePacket)
+                    outputStream.flush()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Ошибка записи в TUN: ${e.message}")
+                }
+            }
+            VpnStateManager.recordDnsQuery(domainName, dnsQuery.size + dnsResponse.size, "DoH OK")
+        } else {
+            VpnStateManager.recordDnsQuery(domainName, dnsQuery.size, "ERR")
+        }
+    }
+
+    /**
+     * Выполняет HTTPS POST-запрос (RFC 8484) к 1.1.1.1/dns-query
+     */
+    private fun queryCloudflareDoH(dnsQuery: ByteArray): ByteArray? {
+        return try {
+            val url = URL("https://1.1.1.1/dns-query")
+            val conn = url.openConnection() as HttpsURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/dns-message")
+            conn.setRequestProperty("Accept", "application/dns-message")
+            conn.connectTimeout = 4000
+            conn.readTimeout = 4000
+            conn.doOutput = true
+
+            conn.outputStream.use { os ->
+                os.write(dnsQuery)
+                os.flush()
             }
 
-            val destIp = "${buffer.get(16).toInt() and 0xFF}." +
-                    "${buffer.get(17).toInt() and 0xFF}." +
-                    "${buffer.get(18).toInt() and 0xFF}." +
-                    "${buffer.get(19).toInt() and 0xFF}"
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "DoH ошибка: ${e.message}")
+            null
+        }
+    }
 
-            VpnStateManager.recordPacket(length, protocolName, destIp)
+    /**
+     * Собирает валидный IPv4 + UDP пакет для возврата в виртуальный интерфейс Android
+     */
+    private fun buildUdpIpv4Packet(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        payload: ByteArray
+    ): ByteArray {
+        val udpLength = 8 + payload.size
+        val totalLength = 20 + udpLength
+        val buffer = ByteBuffer.allocate(totalLength)
+
+        // IPv4 Header (20 байт)
+        buffer.put(0x45.toByte()) // Version 4, IHL 5
+        buffer.put(0x00.toByte()) // TOS
+        buffer.putShort(totalLength.toShort())
+        buffer.putShort(0x0000.toShort()) // Identification
+        buffer.putShort(0x4000.toShort()) // Flags (Don't Fragment)
+        buffer.put(64.toByte()) // TTL
+        buffer.put(17.toByte()) // Protocol UDP
+        buffer.putShort(0x0000.toShort()) // Checksum placeholder
+        buffer.put(srcIp)
+        buffer.put(dstIp)
+
+        // Расчет контрольной суммы IPv4 заголовка
+        val ipChecksum = calculateIpv4Checksum(buffer.array(), 0, 20)
+        buffer.putShort(10, ipChecksum)
+
+        // UDP Header (8 байт)
+        buffer.putShort(srcPort.toShort())
+        buffer.putShort(dstPort.toShort())
+        buffer.putShort(udpLength.toShort())
+        buffer.putShort(0x0000.toShort()) // UDP checksum (опционально 0 для IPv4)
+
+        // DNS Payload
+        buffer.put(payload)
+
+        return buffer.array()
+    }
+
+    private fun calculateIpv4Checksum(buf: ByteArray, offset: Int, length: Int): Short {
+        var sum = 0
+        var i = offset
+        while (i < offset + length) {
+            if (i == offset + 10) {
+                i += 2
+                continue
+            }
+            val word = ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)
+            sum += word
+            i += 2
+        }
+        while ((sum shr 16) > 0) {
+            sum = (sum and 0xFFFF) + (sum shr 16)
+        }
+        return (sum.inv() and 0xFFFF).toShort()
+    }
+
+    /**
+     * Извлекает читаемое имя домена из сырого DNS-запроса (например, youtube.com)
+     */
+    private fun extractDomainName(dnsQuery: ByteArray): String {
+        return try {
+            val sb = StringBuilder()
+            var pos = 12 // Пропускаем 12-байтный заголовок DNS
+            while (pos < dnsQuery.size) {
+                val len = dnsQuery[pos].toInt() and 0xFF
+                if (len == 0) break
+                pos++
+                if (pos + len > dnsQuery.size) break
+                if (sb.isNotEmpty()) sb.append('.')
+                sb.append(String(dnsQuery, pos, len, Charsets.UTF_8))
+                pos += len
+            }
+            if (sb.isEmpty()) "unknown" else sb.toString()
+        } catch (e: Exception) {
+            "dns-query"
         }
     }
 
@@ -277,7 +421,7 @@ fun LocalVpnScreen() {
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = "LocalShield VPN",
+                text = "LocalShield DoH VPN",
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
@@ -340,7 +484,7 @@ fun LocalVpnScreen() {
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             StatCard(
-                title = "Пакетов",
+                title = "DNS-запросов",
                 value = packetsCount.toString(),
                 modifier = Modifier.weight(1f)
             )
@@ -354,7 +498,7 @@ fun LocalVpnScreen() {
         Spacer(modifier = Modifier.height(20.dp))
 
         Text(
-            text = "Журнал локального туннеля (10.0.0.2)",
+            text = "Журнал шифрованных DNS (Cloudflare DoH)",
             color = Color(0xFF94A3B8),
             fontSize = 13.sp,
             modifier = Modifier
@@ -372,7 +516,7 @@ fun LocalVpnScreen() {
             if (logs.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = "Нажмите ВКЛЮЧИТЬ для создания TUN-интерфейса",
+                        text = "Нажмите ВКЛЮЧИТЬ для запуска DoH-защиты",
                         color = Color(0xFF64748B),
                         fontSize = 13.sp
                     )
