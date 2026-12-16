@@ -19,8 +19,10 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Настройка Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Настройка параметров Gradle и AndroidX
+        run: |
+          echo "android.useAndroidX=true" > gradle.properties
+          echo "org.gradle.jvmargs=-Xmx2048m" >> gradle.properties
 
       - name: Генерация Gradle Wrapper
         run: gradle wrapper --gradle-version 8.7
